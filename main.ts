@@ -9,7 +9,8 @@
 // launch flow. A coin is bought only when, over a trailing 600-slot window, real
 // traders are piling in with both count and SOL volume AND the price is holding
 // above the volume-weighted average price those same trades paid (VWAP) while
-// already up >= 8% from the window's start. The trigger is a cohort-level
+// already up >= 12% from the window's start (V3 thresholds, adopted after
+// grading V1/V2/V3 on the kit dev dataset — see README). The trigger is a cohort-level
 // footprint — many buyers, real size, price above what the crowd paid — rather
 // than one whale trade or a single price print.
 //
@@ -17,20 +18,20 @@
 // its trailing 600-slot window is rebuilt from its TradeEvents. It is BOUGHT,
 // 0.02 SOL, when ALL of these hold:
 //   - age <= 1800 slots since creation (~12 min: still an early window)
-//   - at least 8 trades in the window
-//   - buy SOL volume >= 2x sell SOL volume in the window
-//   - total window SOL volume >= 0.5 SOL (no dust)
-//   - current price >= window VWAP (volume-weighted average price paid in-window)
-//   - current price >= +8% vs the window-start price (oldest trade in-window)
+//   - at least 12 trades in the window, the newest within the last 150 slots
+//   - buy SOL volume >= 3x sell SOL volume in the window
+//   - total window SOL volume >= 1.0 SOL (no dust)
+//   - current price >= window VWAP + 2% (volume-weighted average price paid in-window)
+//   - current price >= +12% vs the window-start price (oldest trade in-window)
 // One buy per mint, decided once: sending the buy removes the coin from the
 // candidate set even if the market rejects it. Max 5 open positions (harness
 // cap); every buy respects the 1% of real-reserve size cap and available cash.
 //
 // EXIT — whole position, whichever comes first:
-//   - take-profit at +30% over the entry fill price
-//   - trailing exit: 12% below the peak once the peak since entry reached +20%
-//   - stop-loss selling everything at -12%
-//   - 7200-slot age exit (~48 min) so capital turns over toward the 20-coin bar
+//   - take-profit at +40% over the entry fill price
+//   - trailing exit: 15% below the peak once the peak since entry reached +25%
+//   - stop-loss selling everything at -15%
+//   - 9000-slot age exit (~60 min) so capital turns over toward the 20-coin bar
 //
 // DETERMINISM: every decision is a pure function of replay state (slots,
 // reserves, fills, trade flow). No randomness, no clock, no network, no
@@ -39,22 +40,25 @@
 
 import { LAMPORTS_PER_SOL, runBot, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bot.ts';
 
-// ---- tunables (V1) ----
+// ---- tunables (V3 — adopted: best dev net PnL of V1/V2/V3) ----
 const STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 20n) / 1000n; // 0.02 SOL per buy
 const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 200n; // 0.005 SOL: smallest buy worth sending
 const MAX_SLIPPAGE_BPS = 2000;
 const WINDOW_SLOTS = 600; // trailing participation window (~4 min)
 const BUY_MAX_AGE_SLOTS = 1800; // only buy coins created within the last ~12 min
-const MIN_TRADES = 8; // trades in the window
-const BUY_VOL_NUM = 2; // buy SOL volume >= 2x sell SOL volume in the window
+const MIN_TRADES = 12; // trades in the window
+const BUY_VOL_NUM = 3; // buy SOL volume >= 2x sell SOL volume in the window
 const BUY_VOL_DEN = 1;
-const MIN_WINDOW_SOL = (LAMPORTS_PER_SOL * 5n) / 10n; // 0.5 SOL total window volume
-const MIN_GAIN_BPS = 800; // price >= +8% vs the window-start price
-const TAKE_PROFIT_BPS = 3000; // +30% over the entry fill price
-const TRAIL_ARM_BPS = 2000; // trailing arms once the peak since entry reached +20%
-const TRAIL_GIVEBACK_BPS = 1200; // sell 12% below the peak
-const STOP_LOSS_BPS = 1200; // -12% under entry
-const AGE_EXIT_SLOTS = 7200; // ~48 min after the fill
+const MIN_WINDOW_SOL = LAMPORTS_PER_SOL; // 1.0 SOL total window volume
+const MIN_GAIN_BPS = 1200; // price >= +12% vs the window-start price
+const VWAP_MARGIN_BPS = 200; // price must clear VWAP by 2%
+const RECENCY_SLOTS = 150; // the window's latest trade must be this fresh: the
+// participation must be live, not 8 trades that all happened 500 slots ago
+const TAKE_PROFIT_BPS = 4000; // +40% over the entry fill price
+const TRAIL_ARM_BPS = 2500; // trailing arms once the peak since entry reached +25%
+const TRAIL_GIVEBACK_BPS = 1500; // sell 15% below the peak
+const STOP_LOSS_BPS = 1500; // -15% under entry
+const AGE_EXIT_SLOTS = 9000; // ~60 min after the fill
 
 interface WinTrade {
   slot: number;
@@ -199,6 +203,8 @@ await runBot({
       while (c.trades.length > 0 && c.trades[0].slot < cutoff) c.trades.shift();
       const n = c.trades.length;
       if (n < MIN_TRADES) continue;
+      // The flow must be live: the window's newest trade has to be recent.
+      if (batch.slot - c.trades[n - 1].slot > RECENCY_SLOTS) continue;
       let buySol = 0n;
       let sellSol = 0n;
       let sumSol = 0n;
@@ -211,8 +217,8 @@ await runBot({
       }
       if (sumSol < MIN_WINDOW_SOL) continue;
       if (buySol * BigInt(BUY_VOL_DEN) < sellSol * BigInt(BUY_VOL_NUM)) continue;
-      // Price holds above the window VWAP: vq/vt >= sumSol/sumTok.
-      if (curve.virtual_quote_reserves * sumTok < sumSol * curve.virtual_token_reserves) continue;
+      // Price holds above the window VWAP: vq/vt >= (sumSol/sumTok) * (1 + margin).
+      if (curve.virtual_quote_reserves * sumTok * 10000n < sumSol * curve.virtual_token_reserves * BigInt(10000 + VWAP_MARGIN_BPS)) continue;
       // Price already up >= 8% vs the window-start price (oldest trade in-window).
       const first = c.trades[0];
       if (!gainAtLeast(curve.virtual_quote_reserves, curve.virtual_token_reserves, first.vq, first.vt, MIN_GAIN_BPS)) continue;
